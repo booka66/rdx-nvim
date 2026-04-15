@@ -85,15 +85,78 @@ local function nearest(bufnr, lnum, kinds)
   return best
 end
 
+-- ── easter eggs ───────────────────────────────────────────────────────────
+
+local WARMUP_QUIPS = {
+  "waking the daemon…",
+  "consulting the sandbox spirits…",
+  "bazel is thinking real hard…",
+  "asking the BUILD graph nicely…",
+  "warming up 4000 node_modules you'll never see…",
+  "fetching the ghost of npm past…",
+  "yes, it's this slow on purpose…",
+  "convincing hermetic build to trust your filesystem…",
+  "spinning up a fresh universe…",
+  "telling jest that yes, it exists…",
+}
+
+local STREAK_TAUNTS = {
+  [3]  = "(×3) third time's the charm?",
+  [5]  = "(×5) definition of insanity",
+  [7]  = "(×7) have you tried `console.log`?",
+  [10] = "(×10) maybe it IS the test",
+  [15] = "(×15) ok but have you tried crying",
+  [20] = "(×20) genuine concern now",
+}
+
+local streaks = {}          -- [filter] = count
+local fancy_lens = false    -- toggled by konami
+local konami_buf = ""
+local KONAMI = "kkjjhlhlba"
+
+local function next_quip()
+  return WARMUP_QUIPS[math.random(#WARMUP_QUIPS)]
+end
+
+local function streak_suffix(filter)
+  streaks[filter] = (streaks[filter] or 0) + 1
+  local n = streaks[filter]
+  -- exact-match taunts, else fall back to highest <= n
+  if STREAK_TAUNTS[n] then return " " .. STREAK_TAUNTS[n] end
+  return ""
+end
+
+local function is_friday_afternoon()
+  local t = os.date("*t")
+  return t.wday == 6 and t.hour >= 15
+end
+
+local function friday_guard(target)
+  if not (target:match(":playwright_test$") or target:match(":e2e_test$")) then
+    return true
+  end
+  if not is_friday_afternoon() then return true end
+  local choice = vim.fn.confirm(
+    "it's Friday afternoon. running E2E tests anyway?",
+    "&yes\n&no", 2
+  )
+  return choice == 1
+end
+
 -- ── runner ────────────────────────────────────────────────────────────────
 
 local function run_bazel(target, filter, cwd)
+  if not friday_guard(target) then
+    vim.notify("[rdx] friday saved you. go home.", vim.log.levels.INFO)
+    return
+  end
   local cmd = string.format(
     "bazel test %s --nocache_test_results --test_filter=%s",
     target,
     vim.fn.shellescape(filter)
   )
-  vim.notify("[rdx] " .. cmd, vim.log.levels.INFO)
+  local msg = string.format("[rdx] %s — %s%s", next_quip(), cmd, streak_suffix(filter))
+  vim.notify(msg, vim.log.levels.INFO)
   vim.cmd("botright 15split")
   vim.cmd("enew")
   vim.fn.termopen(cmd, { cwd = cwd })
@@ -140,8 +203,27 @@ end
 function M.run_file()
   local p = prep({})
   if not p then return end
-  local fname = vim.fn.fnamemodify(p.path, ":t:r") -- strips only final .ts/.tsx
+  local fname = vim.fn.fnamemodify(p.path, ":t:r")
   run_bazel(p.target, fname, p.ws)
+end
+
+function M.run_yolo()
+  local p = prep({})
+  if not p then return end
+  local tests = scan_tests(0)
+  local its = {}
+  for _, t in ipairs(tests) do
+    if t.kind == "it" or t.kind == "test" then
+      table.insert(its, t)
+    end
+  end
+  if #its == 0 then
+    vim.notify("[rdx] no tests to yolo", vim.log.levels.WARN)
+    return
+  end
+  local pick = its[math.random(#its)]
+  vim.notify("[rdx] 🎲 yolo: " .. pick.name, vim.log.levels.INFO)
+  run_bazel(p.target, pick.name, p.ws)
 end
 
 function M.show_target()
@@ -156,28 +238,65 @@ end
 
 -- ── virtual-text "code lens" ──────────────────────────────────────────────
 
+local function lens_label(kind)
+  if fancy_lens then
+    return kind == "describe" and "🌟 describe mission" or "🚀 blast off"
+  end
+  return kind == "describe" and "▶ run describe" or "▶ run test"
+end
+
 function M.refresh_lens(bufnr)
   bufnr = bufnr or 0
   if not vim.api.nvim_buf_is_valid(bufnr) then return end
   vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
   local tests = scan_tests(bufnr)
   for _, t in ipairs(tests) do
-    local label = t.kind == "describe" and "▶ run describe" or "▶ run test"
     vim.api.nvim_buf_set_extmark(bufnr, ns, t.lnum - 1, 0, {
-      virt_text = { { label, "Comment" } },
+      virt_text = { { lens_label(t.kind), "Comment" } },
       virt_text_pos = "eol",
     })
   end
+end
+
+local function refresh_all_lenses()
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) then
+      local name = vim.api.nvim_buf_get_name(b)
+      if name:match("%.spec%.tsx?$") then M.refresh_lens(b) end
+    end
+  end
+end
+
+-- ── konami listener ───────────────────────────────────────────────────────
+
+local function konami_init()
+  local kns = vim.api.nvim_create_namespace("rdx_konami")
+  vim.on_key(function(_, typed)
+    if not typed or #typed ~= 1 then return end
+    if vim.api.nvim_get_mode().mode ~= "n" then return end
+    konami_buf = (konami_buf .. typed):sub(-#KONAMI)
+    if konami_buf == KONAMI then
+      fancy_lens = not fancy_lens
+      konami_buf = ""
+      vim.notify(
+        "[rdx] 🚀 konami mode " .. (fancy_lens and "ON" or "OFF"),
+        vim.log.levels.INFO
+      )
+      refresh_all_lenses()
+    end
+  end, kns)
 end
 
 -- ── setup ─────────────────────────────────────────────────────────────────
 
 function M.setup(opts)
   opts = opts or {}
+  math.randomseed(os.time())
 
   vim.api.nvim_create_user_command("RdxTest", M.run_nearest, { desc = "rdx: run nearest it/test" })
   vim.api.nvim_create_user_command("RdxTestDescribe", M.run_describe, { desc = "rdx: run nearest describe" })
   vim.api.nvim_create_user_command("RdxTestFile", M.run_file, { desc = "rdx: run whole spec file" })
+  vim.api.nvim_create_user_command("RdxYolo", M.run_yolo, { desc = "rdx: run random test from file" })
   vim.api.nvim_create_user_command("RdxTarget", M.show_target, { desc = "rdx: show resolved bazel target" })
   vim.api.nvim_create_user_command("RdxLens", function() M.refresh_lens(0) end, { desc = "rdx: refresh lens" })
 
@@ -202,10 +321,13 @@ function M.setup(opts)
         map("<leader>rt", M.run_nearest, "rdx: run nearest test")
         map("<leader>rd", M.run_describe, "rdx: run describe")
         map("<leader>rf", M.run_file, "rdx: run file")
+        map("<leader>ry", M.run_yolo, "rdx: yolo")
         map("<leader>r?", M.show_target, "rdx: show target")
       end,
     })
   end
+
+  if opts.konami ~= false then konami_init() end
 end
 
 return M
