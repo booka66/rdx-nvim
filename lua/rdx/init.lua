@@ -226,6 +226,72 @@ function M.run_yolo()
   run_bazel(p.target, pick.name, p.ws)
 end
 
+-- ── tsconfig exclude toggle ───────────────────────────────────────────────
+
+function M.toggle_tsconfig_exclude()
+  local path = vim.api.nvim_buf_get_name(0)
+  if path == "" then
+    vim.notify("[rdx] buffer has no file", vim.log.levels.ERROR)
+    return
+  end
+  local dir = find_ancestor(path, "tsconfig.json")
+  if not dir then
+    vim.notify("[rdx] tsconfig.json not found", vim.log.levels.ERROR)
+    return
+  end
+  local file = dir .. "/tsconfig.json"
+  local lines = vim.fn.readfile(file)
+
+  local start_i, end_i
+  for i, line in ipairs(lines) do
+    if not start_i and line:match('"exclude"%s*:%s*%[') then
+      start_i = i
+      if line:match('%]') then end_i = i; break end
+    elseif start_i and line:match('%]') then
+      end_i = i
+      break
+    end
+  end
+  if not start_i or not end_i then
+    vim.notify("[rdx] no exclude array in " .. file, vim.log.levels.WARN)
+    return
+  end
+
+  local inner_first, inner_last = start_i + 1, end_i - 1
+  if inner_first > inner_last then
+    vim.notify("[rdx] exclude array is empty", vim.log.levels.WARN)
+    return
+  end
+
+  local all_commented = true
+  for i = inner_first, inner_last do
+    local l = lines[i]
+    if l:match("%S") and not l:match("^%s*//") then
+      all_commented = false
+      break
+    end
+  end
+
+  for i = inner_first, inner_last do
+    local l = lines[i]
+    if l:match("%S") then
+      if all_commented then
+        lines[i] = l:gsub("^(%s*)//%s?", "%1", 1)
+      else
+        lines[i] = l:gsub("^(%s*)(%S)", "%1// %2", 1)
+      end
+    end
+  end
+
+  vim.fn.writefile(lines, file)
+  vim.notify(
+    string.format("[rdx] %s exclude in %s",
+      all_commented and "uncommented" or "commented out", file),
+    vim.log.levels.INFO
+  )
+  vim.cmd("checktime")
+end
+
 function M.show_target()
   local path = vim.api.nvim_buf_get_name(0)
   local target, err = get_target(path)
@@ -298,6 +364,7 @@ function M.setup(opts)
   vim.api.nvim_create_user_command("RdxTestFile", M.run_file, { desc = "rdx: run whole spec file" })
   vim.api.nvim_create_user_command("RdxYolo", M.run_yolo, { desc = "rdx: run random test from file" })
   vim.api.nvim_create_user_command("RdxTarget", M.show_target, { desc = "rdx: show resolved bazel target" })
+  vim.api.nvim_create_user_command("RdxToggleExclude", M.toggle_tsconfig_exclude, { desc = "rdx: toggle tsconfig exclude" })
   vim.api.nvim_create_user_command("RdxLens", function() M.refresh_lens(0) end, { desc = "rdx: refresh lens" })
 
   if opts.lens ~= false then
@@ -323,6 +390,7 @@ function M.setup(opts)
         map("<leader>rf", M.run_file, "rdx: run file")
         map("<leader>ry", M.run_yolo, "rdx: yolo")
         map("<leader>r?", M.show_target, "rdx: show target")
+        map("<leader>rT", M.toggle_tsconfig_exclude, "rdx: toggle tsconfig exclude")
       end,
     })
   end
